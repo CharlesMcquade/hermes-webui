@@ -35,7 +35,13 @@ const watchdog=setTimeout(()=>{console.error('roundtrip stalled');process.exit(1
   assert.deepEqual(stored.files,paths,'saved attachment identities must equal the real upload destinations');
   for(const files of [live,stored.files]){
     const html=_steerRowInnerHtml('choose B',files,'','sid');
-    for(const path of paths)assert.ok(html.includes('&path='+encodeURIComponent(path)),html);
+    // Fork download API accepts attachment basenames, not absolute filesystem
+    // paths. Preserve that separate transport contract while asserting the
+    // stored identity array above is byte-for-byte equal to upload destinations.
+    for(const path of paths){
+      const name=path.split(/[\\/]/).pop()||path;
+      assert.ok(html.includes('&path='+encodeURIComponent(name)),html);
+    }
   }
   const wrapped='[OUT-OF-BAND USER MESSAGE]\n'+wire+'\n[/OUT-OF-BAND USER MESSAGE]';
   assert.deepEqual(_steerDisplayParts(wrapped),stored);
