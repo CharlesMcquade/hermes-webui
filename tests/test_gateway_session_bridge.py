@@ -3,9 +3,10 @@ import asyncio
 from contextlib import asynccontextmanager
 import json
 import os
+from pathlib import Path
 import socket
 import tempfile
-from pathlib import Path
+
 from types import SimpleNamespace
 
 import pytest
@@ -71,6 +72,7 @@ def test_private_unix_roundtrip_and_cleanup(short_private_socket_root, monkeypat
     from websockets.asyncio.client import unix_connect
     tmp_path = short_private_socket_root
     path = tmp_path / "session.sock"
+    assert len(os.fsencode(str(path))) < 100, "private Unix socket path must fit the platform limit"
     # The suite's IP-only guard rejects Unix paths. Permit only this disposable
     # socket for the roundtrip; keep every TCP and other Unix connection blocked.
     real_connect = socket.socket.connect
@@ -94,10 +96,10 @@ def test_private_unix_roundtrip_and_cleanup(short_private_socket_root, monkeypat
         server = asyncio.create_task(bridge.serve(str(path), tmp_path, {"default"}))
         try:
             for _ in range(100):
-                if path.exists(): break
-                if server.done():
-                    await server  # surface bind/startup errors, never disguise them as a missing socket
+                if path.exists() or server.done(): break
                 await asyncio.sleep(.01)
+            if server.done():
+                await server  # surface the listener's own error instead of a missing-socket one
             bridge.private_path(path)
             async with unix_connect(str(path), subprotocols=[bridge.PROTOCOL]) as ws:
                 bridge.check_peer(ws)

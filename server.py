@@ -21,6 +21,11 @@ _webui_root = os.path.dirname(os.path.abspath(__file__))
 if _webui_root not in sys.path:
     sys.path.insert(0, _webui_root)
 
+# #9052: cap glibc malloc arenas while only the main thread exists and before
+# any Agent or api.* import can start one; glibc latches its limit later.
+from startup_memory_limits import apply_startup_arena_cap
+apply_startup_arena_cap()
+
 # Test-mode network isolation keeps subprocess-backed tests hermetic.
 # (Extracted to api/test_network_guard.py to keep this entry point thin.)
 from api.test_network_guard import install_test_network_block

@@ -381,4 +381,3 @@ class TestCancelInterrupt:
             config.clear_session_writeback_owner(session_id)
         except Exception:
             pass
-

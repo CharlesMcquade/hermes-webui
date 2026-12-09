@@ -53,9 +53,9 @@ def test_delivery_options_includes_common_platforms():
     result, status = get("/api/crons/delivery-options")
     assert status == 200
     values = [p["value"] for p in result["platforms"]]
-    # Telegram/Discord/etc. are plugins in current Agents and cannot be promised
-    # when those plugins are disabled or unavailable. Core still owns these two.
-    for expected in ("local", "webhook", "wecom_callback"):
+    # WeCom callback and other messaging platforms are plugins in current Agents;
+    # only local and webhook are guaranteed without plugin discovery.
+    for expected in ("local", "webhook"):
         assert expected in values, f"Expected core platform '{expected}' not found in: {values}"
 
 
