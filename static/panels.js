@@ -5353,6 +5353,48 @@ function _renderInsights(d, box, wikiStatus, skillUsage) {
   } else {
     modelsHtml = `<div class="insights-card"><div class="insights-card-title">${esc(t('insights_models'))}</div><div class="insights-empty">${esc(t('insights_no_usage_data'))}</div></div>`;
   }
+  const providerRows = Array.isArray(d.provider_usage) ? d.provider_usage : [];
+  const fmtProviderCost = value => {
+    if (value === null || value === undefined || !Number.isFinite(Number(value))) return t('insights_no_cost');
+    const amount = Number(value);
+    if (amount === 0) return '$0.00';
+    if (amount > 0 && amount < 0.000001) return '<$0.000001';
+    const digits = amount < 0.01 ? 6 : amount < 1 ? 4 : 2;
+    return '$' + amount.toFixed(digits).replace(/(?:\.0+|(\.\d*?)0+)$/, '$1');
+  };
+  const providerUsageHtml = `<div class="insights-card provider-usage-card">
+    <div class="insights-card-title">${esc(t('insights_provider_usage_title'))}</div>
+    <div class="provider-usage-note">${esc(t('insights_provider_usage_note'))}</div>
+    <div class="provider-usage-sources">${esc(t('insights_provider_usage_sources'))}
+      <a href="https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing" target="_blank" rel="noopener noreferrer">GitHub Copilot</a>
+      · <a href="https://www.coreweave.com/forge-pricing/inference-agents" target="_blank" rel="noopener noreferrer">CoreWeave Forge</a>
+    </div>
+    ${providerRows.length ? `<div class="insights-table provider-usage-table" role="table">
+      <div class="insights-table-head" role="row">
+        <span role="columnheader">${esc(t('insights_provider_usage_provider'))}</span>
+        <span role="columnheader">${esc(t('insights_provider_usage_model'))}</span>
+        <span role="columnheader">${esc(t('insights_provider_usage_calls'))}</span>
+        <span role="columnheader">${esc(t('insights_provider_usage_tokens'))}</span>
+        <span role="columnheader">${esc(t('insights_provider_usage_gross'))}</span>
+        <span role="columnheader">${esc(t('insights_provider_usage_actual'))}</span>
+        <span role="columnheader">${esc(t('insights_provider_usage_status'))}</span>
+      </div>${providerRows.map(row => {
+        const route = row.route_host
+          ? `${row.route_host}${row.route_path || ''}`
+          : '';
+        const detail = [row.task || 'main', route, row.billing_mode || ''].filter(Boolean).join(' · ');
+        const modelTitle = `${row.model || 'unknown'} · ${detail} · ${fmtNum(row.sessions)} ${t('insights_sessions')}`;
+        return `<div class="insights-table-row" role="row">
+          <span class="provider-usage-provider" role="cell">${esc(row.provider || '')}</span>
+          <span class="provider-usage-model" role="cell" title="${esc(modelTitle)}"><strong>${esc(row.model || 'unknown')}</strong><small>${esc(detail)}</small></span>
+          <span role="cell">${fmtNum(row.api_call_count)}</span>
+          <span class="provider-usage-tokens" role="cell">${fmtTokens(row.total_tokens)}</span>
+          <span class="provider-usage-cost" role="cell">${esc(fmtProviderCost(row.gross_estimate_usd))}</span>
+          <span class="provider-usage-cost" role="cell">${esc(fmtProviderCost(row.provider_actual_usd))}</span>
+          <span role="cell">${esc(t('insights_provider_usage_status_' + (row.cost_status || 'unknown')))}</span>
+        </div>`;
+      }).join('')}</div>` : `<div class="insights-empty">${esc(t('insights_provider_usage_empty'))}</div>`}
+  </div>`;
   const modelHealthHtml = _renderStaticModelHealthTable();
 
   // Activity by day of week
@@ -5442,6 +5484,7 @@ function _renderInsights(d, box, wikiStatus, skillUsage) {
       </div>
       ${dailyHtml}
       ${modelHealthHtml}
+      ${providerUsageHtml}
       <div class="insights-row insights-usage-grid">
         ${tokenCards}
         ${modelsHtml}

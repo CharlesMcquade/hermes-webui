@@ -17958,6 +17958,137 @@ def _handle_insights(handler, parsed) -> bool:
     except Exception:
         logger.debug("Failed to include CLI sessions in insights", exc_info=True)
 
+    # Provider usage comes from Agent's request-derived route ledger. Keep it
+    # separate from the legacy session totals above: those totals are not an
+    # invoice and must not be double-counted into the overview cards.
+    provider_usage = []
+    try:
+        from api.models import _active_state_db_path
+        db_path = _active_state_db_path()
+        if db_path and db_path.exists():
+            with closing(open_state_db_readonly(db_path)) as conn:
+                conn.row_factory = sqlite3.Row
+                cur = conn.cursor()
+                tables = {
+                    row[0] for row in cur.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    ).fetchall()
+                }
+                if "session_model_usage" in tables and "sessions" in tables:
+                    usage_cols = {
+                        row[1] for row in cur.execute("PRAGMA table_info(session_model_usage)").fetchall()
+                    }
+                    session_cols = {
+                        row[1] for row in cur.execute("PRAGMA table_info(sessions)").fetchall()
+                    }
+                    if {"session_id", "model"} <= usage_cols and {"id", "started_at"} <= session_cols:
+                        def _usage_col(name, fallback):
+                            return f"COALESCE(u.{name}, {fallback})" if name in usage_cols else fallback
+
+                        _model = _usage_col("model", "'unknown'")
+                        _provider = _usage_col("billing_provider", "''")
+                        _base_url = _usage_col("billing_base_url", "''")
+                        _billing_mode = _usage_col("billing_mode", "''")
+                        _task = _usage_col("task", "''")
+                        _calls = _usage_col("api_call_count", "0")
+                        _input = _usage_col("input_tokens", "0")
+                        _output = _usage_col("output_tokens", "0")
+                        _cache_read = _usage_col("cache_read_tokens", "0")
+                        _cache_write = _usage_col("cache_write_tokens", "0")
+                        _estimated = _usage_col("estimated_cost_usd", "0")
+                        _actual = _usage_col("actual_cost_usd", "0")
+                        _status = _usage_col("cost_status", "'unknown'")
+                        end_cmp = "<" if end_exclusive else "<="
+                        cur.execute(f"""
+                            SELECT {_model} AS model,
+                                   {_provider} AS billing_provider,
+                                   {_base_url} AS billing_base_url,
+                                   {_billing_mode} AS billing_mode,
+                                   {_task} AS task,
+                                   COUNT(DISTINCT u.session_id) AS sessions,
+                                   SUM({_calls}) AS api_call_count,
+                                   SUM({_input}) AS input_tokens,
+                                   SUM({_output}) AS output_tokens,
+                                   SUM({_cache_read}) AS cache_read_tokens,
+                                   SUM({_cache_write}) AS cache_write_tokens,
+                                   SUM(CASE WHEN {_status} IN ('estimated', 'actual') OR {_estimated} > 0
+                                            THEN {_estimated} ELSE 0 END) AS gross_estimate_usd,
+                                   MAX(CASE WHEN {_status} = 'estimated' OR {_estimated} > 0
+                                            THEN 1 ELSE 0 END) AS has_gross_estimate,
+                                   SUM(CASE WHEN {_status} = 'actual' OR {_actual} > 0
+                                            THEN {_actual} ELSE 0 END) AS provider_actual_usd,
+                                   MAX(CASE WHEN {_status} = 'actual' OR {_actual} > 0
+                                            THEN 1 ELSE 0 END) AS has_provider_actual,
+                                   MAX(CASE WHEN {_status} = 'unknown' OR {_status} = ''
+                                            THEN 1 ELSE 0 END) AS has_unknown,
+                                   MAX(CASE WHEN {_status} = 'included'
+                                            THEN 1 ELSE 0 END) AS has_included
+                            FROM session_model_usage AS u
+                            JOIN sessions AS s ON s.id = u.session_id
+                            WHERE s.started_at >= ?
+                              AND s.started_at {end_cmp} ?
+                            GROUP BY {_model}, {_provider}, {_base_url}, {_billing_mode}, {_task}
+                            ORDER BY billing_provider, model, billing_base_url, task
+                        """, (cutoff, end_cutoff))
+                        for row in cur.fetchall():
+                            source_provider = str(row["billing_provider"] or "").strip().lower()
+                            route_url = str(row["billing_base_url"] or "")
+                            route_parts = urlsplit(route_url)
+                            route_host = (route_parts.hostname or "").lower()
+                            route_path = (route_parts.path or "").rstrip("/")
+                            is_copilot = (
+                                source_provider in {"copilot", "github-copilot"}
+                                and (not route_host or route_host == "api.githubcopilot.com"
+                                     or route_host.endswith(".githubcopilot.com"))
+                            ) or route_host == "api.githubcopilot.com" or route_host.endswith(".githubcopilot.com")
+                            is_coreweave = (
+                                source_provider in {"wandb", "coreweave", "coreweave-inference"}
+                                and (not route_host or route_host == "api.inference.wandb.ai")
+                            ) or route_host == "api.inference.wandb.ai"
+                            if is_copilot:
+                                display_provider = "GitHub Copilot"
+                            elif is_coreweave or (
+                                source_provider == "custom:wandb" and route_host == "api.inference.wandb.ai"
+                            ):
+                                display_provider = "CoreWeave Inference"
+                            else:
+                                continue
+
+                            has_estimate = bool(row["has_gross_estimate"])
+                            has_actual = bool(row["has_provider_actual"])
+                            has_unknown = bool(row["has_unknown"])
+                            has_included = bool(row["has_included"])
+                            statuses = []
+                            if has_estimate:
+                                statuses.append("estimated")
+                            if has_actual:
+                                statuses.append("actual")
+                            if has_included:
+                                statuses.append("included")
+                            if has_unknown:
+                                statuses.append("unknown")
+                            status = "mixed" if len(statuses) > 1 else (statuses[0] if statuses else "unknown")
+                            input_tokens = _safe_usage_int(row["input_tokens"])
+                            output_tokens = _safe_usage_int(row["output_tokens"])
+                            cache_read_tokens = _safe_usage_int(row["cache_read_tokens"])
+                            cache_write_tokens = _safe_usage_int(row["cache_write_tokens"])
+                            provider_usage.append({
+                                "provider": display_provider,
+                                "model": str(row["model"] or "unknown"),
+                                "task": str(row["task"] or "main"),
+                                "route_host": route_host,
+                                "route_path": route_path,
+                                "billing_mode": str(row["billing_mode"] or ""),
+                                "sessions": _safe_usage_int(row["sessions"]),
+                                "api_call_count": _safe_usage_int(row["api_call_count"]),
+                                "total_tokens": input_tokens + output_tokens + cache_read_tokens + cache_write_tokens,
+                                "gross_estimate_usd": _safe_cost_float(row["gross_estimate_usd"]) if has_estimate else None,
+                                "provider_actual_usd": _safe_cost_float(row["provider_actual_usd"]) if has_actual else None,
+                                "cost_status": status,
+                            })
+    except Exception:
+        logger.debug("Failed to include provider route usage in insights", exc_info=True)
+
     # Build model breakdown
     total_tokens = total_input_tokens + total_output_tokens
     models_breakdown = []
@@ -18042,6 +18173,7 @@ def _handle_insights(handler, parsed) -> bool:
         "total_tokens": total_tokens,
         "total_cost": round(total_cost, 6),
         "models": models_breakdown,
+        "provider_usage": provider_usage,
         "daily_tokens": daily_series,
         "activity_by_day": dow_data,
         "activity_by_hour": hod_data,

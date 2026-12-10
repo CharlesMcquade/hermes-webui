@@ -1,7 +1,11 @@
 import io
 import json
 import pathlib
+import shutil
+import sqlite3
+import subprocess
 import sys
+import textwrap
 import time
 
 import pytest
@@ -62,6 +66,144 @@ def _call_insights(monkeypatch, tmp_path, entries, days="7", now=None, query=Non
 
 def _day(ts):
     return time.strftime("%Y-%m-%d", time.localtime(ts))
+
+
+def test_insights_provider_usage_keeps_provider_routes_and_unknown_costs_separate(monkeypatch, tmp_path):
+    import api.models as models
+
+    db_path = tmp_path / "state.db"
+    now = time.mktime((2026, 5, 4, 12, 0, 0, 0, 0, -1))
+    started_at = now - 3600
+    with sqlite3.connect(db_path) as conn:
+        conn.executescript("""
+            CREATE TABLE sessions (
+                id TEXT PRIMARY KEY, model TEXT, message_count INTEGER DEFAULT 0,
+                input_tokens INTEGER DEFAULT 0, output_tokens INTEGER DEFAULT 0,
+                estimated_cost_usd REAL DEFAULT 0, cache_read_tokens INTEGER DEFAULT 0,
+                cache_write_tokens INTEGER DEFAULT 0, started_at REAL, source TEXT
+            );
+            CREATE TABLE session_model_usage (
+                session_id TEXT NOT NULL, model TEXT NOT NULL, billing_provider TEXT NOT NULL,
+                billing_base_url TEXT NOT NULL, billing_mode TEXT NOT NULL, task TEXT NOT NULL,
+                api_call_count INTEGER NOT NULL, input_tokens INTEGER NOT NULL,
+                output_tokens INTEGER NOT NULL, cache_read_tokens INTEGER NOT NULL,
+                cache_write_tokens INTEGER NOT NULL, estimated_cost_usd REAL NOT NULL,
+                actual_cost_usd REAL NOT NULL, cost_status TEXT, cost_source TEXT
+            );
+        """)
+        old_started_at = now - (30 * 86400)
+        future_started_at = now + (30 * 86400)
+        session_rows = [
+            ("copilot-est", "shared-model", 0, 0, 0, 0, 0, 0, started_at, "webui"),
+            ("copilot-actual", "shared-model", 0, 0, 0, 0, 0, 0, started_at, "webui"),
+            ("wandb-unknown", "shared-model", 0, 0, 0, 0, 0, 0, started_at, "webui"),
+            ("other-provider", "shared-model", 0, 0, 0, 0, 0, 0, started_at, "webui"),
+            ("copilot-old", "shared-model", 0, 0, 0, 0, 0, 0, old_started_at, "webui"),
+            ("copilot-future", "shared-model", 0, 0, 0, 0, 0, 0, future_started_at, "webui"),
+        ]
+        conn.executemany("INSERT INTO sessions VALUES (?,?,?,?,?,?,?,?,?,?)", session_rows)
+        usage_rows = [
+            ("copilot-est", "shared-model", "copilot", "https://api.githubcopilot.com", "official_docs_snapshot", "", 2,
+             10, 5, 2, 1, 0.01, 0.0, "estimated", "official_docs_snapshot"),
+            ("copilot-actual", "shared-model", "copilot", "https://api.githubcopilot.com", "official_docs_snapshot", "", 1,
+             20, 8, 3, 2, 0.02, 0.03, "actual", "provider_cost_api"),
+            ("wandb-unknown", "shared-model", "custom:wandb", "https://api.inference.wandb.ai/v1", "unknown", "", 5,
+             30, 9, 0, 0, 0.0, 0.0, "unknown", "none"),
+            ("other-provider", "shared-model", "openai", "https://api.openai.com/v1", "official_docs_snapshot", "", 1,
+             1, 1, 0, 0, 0.001, 0.0, "estimated", "official_docs_snapshot"),
+            ("copilot-old", "shared-model", "copilot", "https://api.githubcopilot.com", "official_docs_snapshot", "", 10,
+             1000, 1000, 0, 0, 1.0, 0.0, "estimated", "official_docs_snapshot"),
+            ("copilot-future", "shared-model", "copilot", "https://api.githubcopilot.com", "official_docs_snapshot", "", 10,
+             1000, 1000, 0, 0, 1.0, 0.0, "estimated", "official_docs_snapshot"),
+        ]
+        conn.executemany("INSERT INTO session_model_usage VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", usage_rows)
+    monkeypatch.setattr(models, "_active_state_db_path", lambda: db_path)
+
+    data = _call_insights(monkeypatch, tmp_path, [], now=now)
+
+    rows = data["provider_usage"]
+    assert len(rows) == 2
+    copilot = next(row for row in rows if row["provider"] == "GitHub Copilot")
+    coreweave = next(row for row in rows if row["provider"] == "CoreWeave Inference")
+    assert copilot["model"] == coreweave["model"] == "shared-model"
+    assert (coreweave["route_host"], coreweave["route_path"], coreweave["billing_mode"]) == (
+        "api.inference.wandb.ai", "/v1", "unknown",
+    )
+    assert (copilot["sessions"], copilot["api_call_count"], copilot["total_tokens"]) == (2, 3, 51)
+    assert copilot["gross_estimate_usd"] == pytest.approx(0.03)
+    assert copilot["provider_actual_usd"] == pytest.approx(0.03)
+    assert copilot["cost_status"] == "mixed"
+    assert coreweave["cost_status"] == "unknown"
+    assert coreweave["gross_estimate_usd"] is None
+    assert coreweave["provider_actual_usd"] is None
+
+    absolute_data = _call_insights(
+        monkeypatch, tmp_path, [], now=now, query="start=2026-05-04&end=2026-05-04",
+    )
+    absolute_copilot = next(
+        row for row in absolute_data["provider_usage"] if row["provider"] == "GitHub Copilot"
+    )
+    assert (absolute_copilot["sessions"], absolute_copilot["api_call_count"], absolute_copilot["total_tokens"]) == (2, 3, 51)
+    assert absolute_copilot["gross_estimate_usd"] == pytest.approx(0.03)
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node required for renderer behavior test")
+def test_provider_usage_renderer_keeps_unknown_and_small_costs_distinct():
+    start = PANELS_JS.index("function _renderInsights(d, box, wikiStatus, skillUsage) {")
+    end = PANELS_JS.index("\nasync function clearConversation()", start)
+    renderer = PANELS_JS[start:end]
+    script = textwrap.dedent("""
+        const assert = require('node:assert/strict');
+        const vm = require('node:vm');
+        const context = {
+          t: key => ({
+            insights_no_cost: 'N/A', insights_footer: 'Last {days} days',
+            insights_provider_usage_status_mixed: 'Mixed',
+            insights_provider_usage_status_unknown: 'Unknown',
+            insights_provider_usage_status_estimated: 'Estimated',
+          }[key] || key),
+          esc: value => String(value ?? '').replace(/[&<>"']/g, ch => ({
+            '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+          }[ch])),
+          li: () => '', $: () => null,
+          _bucketDailyTokensForChart: rows => rows,
+          _renderStaticModelHealthTable: () => '',
+          _renderSystemHealthPanel: () => '',
+          _renderLlmWikiStatus: () => '',
+          _renderSkillUsage: () => '',
+        };
+        vm.createContext(context);
+        vm.runInContext(__RENDERER__, context);
+        const box = {innerHTML: ''};
+        context._renderInsights({
+          total_sessions: 3, total_messages: 0, total_tokens: 51,
+          total_cost: 0, total_input_tokens: 0, total_output_tokens: 0,
+          period_days: 7, daily_tokens: [], models: [], activity_by_day: [], activity_by_hour: [],
+          provider_usage: [
+            {provider: 'GitHub Copilot', model: 'gpt-6-luna', task: 'main',
+             route_host: 'api.githubcopilot.com', route_path: '', billing_mode: 'official_docs_snapshot',
+             sessions: 1, api_call_count: 2, total_tokens: 2000,
+             gross_estimate_usd: 0.0006, provider_actual_usd: 0.03, cost_status: 'mixed'},
+            {provider: 'CoreWeave Inference', model: 'deepseek-ai/DeepSeek-V4.1-Flash-1017', task: 'main',
+             route_host: 'api.inference.wandb.ai', route_path: '/v1', billing_mode: 'unknown',
+             sessions: 1, api_call_count: 5, total_tokens: 39,
+             gross_estimate_usd: null, provider_actual_usd: null, cost_status: 'unknown'},
+            {provider: 'GitHub Copilot', model: 'tiny-model', task: 'vision',
+             route_host: 'api.githubcopilot.com', route_path: '', billing_mode: 'official_docs_snapshot',
+             sessions: 1, api_call_count: 1, total_tokens: 1,
+             gross_estimate_usd: 0.0000001, provider_actual_usd: null, cost_status: 'estimated'},
+          ],
+        }, box, {}, {});
+        const html = box.innerHTML;
+        assert.ok(html.includes('$0.0006'));
+        assert.ok(html.includes('$0.03'));
+        assert.ok(html.includes('&lt;$0.000001'));
+        assert.ok(html.includes('api.inference.wandb.ai/v1 · unknown'));
+        assert.equal(html.split('class="provider-usage-cost" role="cell">N/A</span>').length - 1, 3);
+        console.log('provider usage renderer assertions passed');
+    """).replace("__RENDERER__", json.dumps(renderer))
+    proc = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, proc.stderr
 
 
 def test_insights_absolute_range_start_end_filters_by_window(monkeypatch, tmp_path):
