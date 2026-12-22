@@ -36,10 +36,12 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 feature_home = os.environ["HERMES_HOME"]
+# api.config installs the Agent's module-move aliases on import (WebUI startup path);
+# the child must import it before the old-path ledger module.
+from api import background_process as bp, config, models, profiles, routes
 from tools import async_delegation as ledger
 from hermes_constants import get_hermes_home, reset_hermes_home_override, set_hermes_home_override
 assert str(get_hermes_home().resolve()) == os.path.realpath(os.environ["HERMES_HOME"]), (get_hermes_home(), os.environ["HERMES_HOME"])
-from api import background_process as bp, config, models, profiles, routes
 from agent import late_delegation_review as reviewer
 
 verdict, expected = sys.argv[1:]
@@ -56,7 +58,7 @@ token = set_hermes_home_override(feature_home)
 try:
     with ledger._DB_LOCK:
         def _seed(conn):
-            assert not conn.execute("SELECT delegation_id FROM async_delegations WHERE delegation_id=?", (ident,)).fetchone(), (ledger._db_path(), feature_home, os.environ["HERMES_HOME"])
+            assert not conn.execute("SELECT delegation_id FROM async_delegations WHERE delegation_id=?", (ident,)).fetchone(), (feature_home, os.environ["HERMES_HOME"])
             conn.execute("""INSERT INTO async_delegations
                 (delegation_id, origin_session, origin_ui_session_id, parent_session_id,
                  state, dispatched_at, completed_at, updated_at, event_json, result_json)

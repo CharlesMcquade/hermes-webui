@@ -127,26 +127,34 @@ def test_steer_admission_and_renderer_contract():
     assert "row.source_event_type==='steer_delivered'" in ui
 
 
-def _backstop_harness(live_after_ms):
+def _backstop_harness(live_after_ms, *, inflight=False):
     """Run the real creation-time backstop with fake timers.
 
     `live_after_ms`: run stays live until this simulated time (None = never live).
+    Upstream #9622 liveness fence: a live run is owned by S.activeStreamId or by
+    INFLIGHT[activeSid] (detached session); the backstop re-arms while owned and
+    deletes the registry + Steer admission hook once the run is dead.
     Returns ms at which the registry + Steer admission hook were deleted.
     """
     messages = (ROOT / 'static/messages.js').read_text()
-    start = messages.index('  const _ANCHOR_BACKSTOP_MAX_DEFER_MS=')
+    start = messages.index('  const _anchorBackstopOwners=')
     end = messages.index('  // Applying an event and painting it are separate outcomes.', start)
     block = messages[start:end]
     live = 'null' if live_after_ms is None else str(live_after_ms)
+    inflight_step = ("ctx.INFLIGHT.sid=live?{streamId:'run'}:undefined;"
+                     if inflight else "")
     return f"""
 const vm=require('vm'),assert=require('assert');
 let now=0;const timers=[];
 const ctx={{
   Date:{{now:()=>now}},
   setTimeout:(fn,ms)=>timers.push({{at:now+ms,fn}}),
+  window:{{}},
   streamId:'run',activeSid:'sid',
   _anchorRegistry:{{}},_admitSteer:()=>true,
   _terminalStateReached:false,_streamFinalized:false,
+  S:{{activeStreamId:null}},
+  INFLIGHT:{{}},
   LIVE_STREAMS:{{}},
 }};
 ctx._anchorRegistryMap=new Map([['run',ctx._anchorRegistry]]);
@@ -154,7 +162,9 @@ ctx._steerAdmissions=new Map([['run',ctx._admitSteer]]);
 const liveUntil={live};
 function step(){{
   timers.sort((a,b)=>a.at-b.at);const t=timers.shift();if(!t)return false;now=t.at;
-  ctx.LIVE_STREAMS.sid=(liveUntil!==null&&now<liveUntil)?{{streamId:'run'}}:undefined;
+  const live=liveUntil!==null&&now<liveUntil;
+  ctx.S.activeStreamId=live?'run':null;
+  {inflight_step}
   t.fn();return true;
 }}
 vm.runInNewContext({json.dumps(block)},ctx);
@@ -165,10 +175,10 @@ console.log(JSON.stringify({{deletedAt}}));
 """
 
 
-def _run_backstop(live_after_ms):
+def _run_backstop(live_after_ms, **kw):
     node = shutil.which('node')
     assert node
-    result = subprocess.run([node, '-e', _backstop_harness(live_after_ms)], text=True, capture_output=True)
+    result = subprocess.run([node, '-e', _backstop_harness(live_after_ms, **kw)], text=True, capture_output=True)
     assert result.returncode == 0, result.stderr
     return json.loads(result.stdout.strip().splitlines()[-1])['deletedAt']
 
@@ -184,9 +194,17 @@ def test_backstop_still_expires_dead_or_detached_runs_on_schedule():
     assert _run_backstop(None) == 10 * 60_000
 
 
-def test_backstop_defer_is_bounded():
-    # Never-ending "live" run: bounded at 6h so the registry cannot leak.
-    assert _run_backstop(10 ** 12) == 6 * 60 * 60_000
+def test_backstop_keeps_detached_live_run_registry_or_steer_hook():
+    # A session switch leaves INFLIGHT owning the stream while the user is elsewhere.
+    assert _run_backstop(47 * 60_000, inflight=True) == 50 * 60_000
+    assert _run_backstop(None, inflight=True) == 10 * 60_000
+
+
+def test_backstop_liveness_fence_has_no_fixed_six_hour_expiry():
+    # Upstream #9622 replaced the fork's 6h forced defer with a liveness fence:
+    # the backstop re-arms for as long as the stream stays live (terminal paths
+    # and explicit cleanups still expire the registry).
+    assert _run_backstop(10 ** 12) is None
 
 
 def test_steer_post_falls_back_to_live_row_when_admission_fails():
